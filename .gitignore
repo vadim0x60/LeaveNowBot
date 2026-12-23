@@ -6,4 +6,7 @@ __pycache__/
 .ruff_cache/
 *.egg-info/
 data/
-.amp/
+/build/
+/.amp/*
+!/.amp/box.yaml
+!/.amp/box-deploy.json

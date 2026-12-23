@@ -1,0 +1,13 @@
+build: |
+  set -eu
+  export UV_PROJECT_ENVIRONMENT=build/venv
+  uv sync --locked --no-dev --no-editable --managed-python --python 3.11 --reinstall-package leavenowbot
+  # A venv points back to the build machine. Ship its interpreter and installed packages together.
+  rm -rf build/python
+  cp -a "$(build/venv/bin/python -I -c 'import sys; print(sys.base_prefix)')/." build/python
+  cp -a build/venv/lib/. build/python/lib/
+source: false
+artifacts: [build/python]
+services:
+  bot:
+    command: ./build/python/bin/python3 -IB -m leavenowbot.web

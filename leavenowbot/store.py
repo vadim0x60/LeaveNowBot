@@ -1,25 +1,41 @@
-from google.cloud import firestore
+import json
+import sqlite3
 
 from leavenowbot.model import Trip
 
 
 class Store:
-    """Firestore-backed trip storage.
+    """SQLite trip storage: one JSON row per chat.
 
-    Cloud Run is configured for one concurrent request, so each document can retain
-    the simple read/change/write state machine used by the bot.
+    Bot.lock serializes every read/change/write, and the database is a few rows, so
+    blocking calls on the event loop are acceptable.
     """
 
-    def __init__(self, project: str | None = None, client=None):
-        self.client = client or firestore.AsyncClient(project=project)
-        self.trips = self.client.collection("trips")
+    def __init__(self, path: str):
+        self.db = sqlite3.connect(path)
+        with self.db:
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS trips (chat_id INTEGER PRIMARY KEY, trip TEXT NOT NULL)"
+            )
 
     async def get(self, chat_id: int) -> Trip | None:
-        snapshot = await self.trips.document(str(chat_id)).get()
-        return Trip(**snapshot.to_dict()) if snapshot.exists else None
+        row = self.db.execute("SELECT trip FROM trips WHERE chat_id = ?", (chat_id,)).fetchone()
+        return Trip(**json.loads(row[0])) if row else None
 
     async def save(self, trip: Trip) -> None:
-        await self.trips.document(str(trip.chat_id)).set(trip.to_dict())
+        with self.db:
+            self.db.execute(
+                "INSERT INTO trips (chat_id, trip) VALUES (?, ?)"
+                " ON CONFLICT (chat_id) DO UPDATE SET trip = excluded.trip",
+                (trip.chat_id, json.dumps(trip.to_dict())),
+            )
 
     async def delete(self, chat_id: int) -> None:
-        await self.trips.document(str(chat_id)).delete()
+        with self.db:
+            self.db.execute("DELETE FROM trips WHERE chat_id = ?", (chat_id,))
+
+    async def chat_ids(self) -> list[int]:
+        return [row[0] for row in self.db.execute("SELECT chat_id FROM trips")]
+
+    def close(self) -> None:
+        self.db.close()

@@ -1,11 +1,14 @@
 import asyncio
-import json
 import time
+import traceback
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import httpx
+import pytest
+from telegram import Bot
+from telegram.error import InvalidToken
 
 from leavenowbot.model import Trip
 from leavenowbot.web import Config, create_app
@@ -33,10 +36,7 @@ def config():
         webhook_secret="telegram-secret",
         allowed={1},
         timezone=ZoneInfo("Europe/London"),
-        project="project",
-        task_location="region",
-        task_queue="queue",
-        task_service_account="tasks@example.com",
+        database=":memory:",
     )
 
 
@@ -60,33 +60,60 @@ def update_payload():
     }
 
 
-def rig(trip=None, verifier=None):
+def rig(trip=None):
     store = MemoryStore(trip)
-    tasks = SimpleNamespace(
-        queue_path=lambda project, location, queue: f"{project}/{location}/{queue}",
-        create_task=AsyncMock(),
-    )
-    app = create_app(
-        config(),
-        store=store,
-        routes=SimpleNamespace(calculate=AsyncMock()),
-        tasks_client=tasks,
-        task_verifier=verifier or AsyncMock(return_value=True),
-    )
+    app = create_app(config(), store=store, routes=SimpleNamespace(calculate=AsyncMock()))
     # ASGITransport does not run lifespan; no Telegram API call is needed by these requests.
     app.state.telegram._initialized = True
-    return app, store, tasks
+    return app, store
+
+
+def test_rejected_telegram_token_stays_out_of_startup_traceback(monkeypatch):
+    app = create_app(config())
+    monkeypatch.setattr(Bot, "get_me", AsyncMock(side_effect=InvalidToken("rejected")))
+
+    async def run():
+        async with app.router.lifespan_context(app):
+            pytest.fail("Started with a rejected token")
+
+    with pytest.raises(RuntimeError, match="InvalidToken") as error:
+        asyncio.run(run())
+    assert config().token not in "".join(traceback.format_exception(error.value))
+
+
+def test_failed_telegram_delivery_requests_retry_without_logging_the_token(monkeypatch, caplog):
+    app, _ = rig()
+    send = AsyncMock(side_effect=InvalidToken(config().token))
+    monkeypatch.setattr(Bot, "send_message", send)
+    pin = update_payload()
+    del pin["message"]["photo"]
+    pin["message"]["location"] = {"latitude": 51.5, "longitude": -0.12}
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="https://bot.example",
+            headers={"X-Telegram-Bot-Api-Secret-Token": config().webhook_secret},
+        ) as client:
+            failed = await client.post("/telegram", json=pin)
+            assert failed.status_code == 500
+            assert config().token not in failed.text + caplog.text
+            assert (await client.post("/telegram", json=update_payload())).status_code == 204
+
+    asyncio.run(run())
+    send.assert_awaited_once()
 
 
 def test_webhook_requires_telegram_secret_and_schedules_active_trip():
     now = time.time()
     trip = Trip(1, phase="tracking", deadline=now + 3600)
-    app, store, tasks = rig(trip)
+    app, store = rig(trip)
 
     async def run():
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="https://bot.example") as client:
             denied = await client.post("/telegram", json=update_payload())
+            assert app.state.scheduler.due == {}
             accepted = await client.post(
                 "/telegram",
                 json=update_payload(),
@@ -96,32 +123,16 @@ def test_webhook_requires_telegram_secret_and_schedules_active_trip():
         assert accepted.status_code == 204
 
     asyncio.run(run())
-    tasks.create_task.assert_awaited_once()
-    assert store.data[1].task_token
-    request = tasks.create_task.await_args.kwargs["task"]["http_request"]
-    assert request["url"] == "https://bot.example/tasks/check"
+    # No location yet, so the next check is the deadline.
+    assert app.state.scheduler.due == {1: trip.deadline}
 
 
-def test_task_authentication_and_current_token_gate_execution():
-    now = time.time()
-    trip = Trip(1, phase="tracking", deadline=now + 3600, task_token="current")
-    verifier = AsyncMock(side_effect=[False, True, True])
-    app, store, tasks = rig(trip, verifier)
-    app.state.bot.tick = AsyncMock()
+def test_task_endpoint_is_gone():
+    app, _ = rig()
 
     async def run():
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="https://bot.example") as client:
-            denied = await client.post("/tasks/check", json={"chat_id": 1, "token": "current"})
-            stale = await client.post("/tasks/check", json={"chat_id": 1, "token": "old"})
-            accepted = await client.post("/tasks/check", json={"chat_id": 1, "token": "current"})
-        assert denied.status_code == 403
-        assert stale.status_code == 204
-        assert accepted.status_code == 204
+            return await client.post("/tasks/check", json={"chat_id": 1, "token": "x"})
 
-    asyncio.run(run())
-    app.state.bot.tick.assert_awaited_once_with(app.state.telegram.bot, 1)
-    tasks.create_task.assert_awaited_once()
-    assert store.data[1].task_token != "current"
-    body = tasks.create_task.await_args.kwargs["task"]["http_request"]["body"]
-    assert json.loads(body)["token"] == store.data[1].task_token
+    assert asyncio.run(run()).status_code == 404

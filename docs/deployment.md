@@ -1,50 +1,44 @@
-# Google Cloud deployment
+# Amp Box deployment
 
-## Deploy or update
+Use a named deployment on a personal [Amp Box](https://ampcode.com/docs/boxes). The bot needs Google Cloud only for the Routes API. Do not run the old `deploy.sh`: it provisions Cloud Run and can change Telegram's webhook.
 
-Use [Open in Cloud Shell](../README.md#deploy-to-google-cloud), or clone the repository anywhere `gcloud`, Python 3, and `curl` are installed. Authenticate with an account that can administer the project, select a billing-enabled project, and run:
+## Set the project secrets
 
-```sh
-gcloud config set project PROJECT_ID
-./deploy.sh
-```
+The project copy lets agents in development orbs use the live APIs. A personal Box does not inherit it. Use Amp's masked prompts or **Secrets & Env Vars** for the LeaveNowBot project. Keep values out of Git and chat.
 
-`deploy.sh` is both the installer and updater. It enables APIs, creates missing resources and IAM bindings, builds from the Dockerfile with Cloud Build, deploys Cloud Run, checks `/healthz`, and registers the Telegram webhook. Reruns retain Firestore data and every secret that already has an enabled version.
+| Name | Value |
+| --- | --- |
+| `TELEGRAM_BOT_TOKEN` | The bot token from [BotFather](https://t.me/BotFather). |
+| `TELEGRAM_WEBHOOK_SECRET` | A random URL-safe token. Ask Amp to generate it from 32 random bytes. |
+| `ALLOWED_USER_IDS` | Your numeric Telegram user ID. Separate multiple IDs with commas. |
+| `GOOGLE_MAPS_API_KEY` | A server key restricted to the Routes API. |
 
-The default region is `europe-west2`. Firestore's location is permanent, so choose before the first run:
+In the key's Google Cloud project, check [billing](https://console.cloud.google.com/projectselector/billing), [enable Routes API](https://console.cloud.google.com/apis/library/routes.googleapis.com) and [permit it on the key](https://console.cloud.google.com/google/maps-apis/credentials). Selecting the API on the key does not enable the service. Browser referrer restrictions won't work for this server.
 
-```sh
-REGION=europe-west1 ./deploy.sh
-```
+## Give the deployment its own copy
 
-Continue setting the same `REGION` on later runs. The script refuses to proceed if it differs from an existing Firestore database. `BOT_TIMEZONE` can likewise override the default `Europe/London` application timezone.
-
-On a first install, the only typed value is the hidden BotFather token. The script creates and stores a Routes-only API key and random webhook secret. It removes any existing Telegram webhook, asks you to send `/start`, and obtains your numeric ID through `getUpdates` before installing the new webhook. For a non-interactive or multi-user setup, provide comma-separated IDs:
+Push the branch with [`.amp/box.yaml`](../.amp/box.yaml) first. From the checkout in an orb, replace `alice/workbench` with your personal Box. Add `--branch BRANCH` for a non-default branch.
 
 ```sh
-ALLOWED_USER_IDS=123456789,987654321 ./deploy.sh
+amp boxes deploy --on alice/workbench --name leavenowbot --private
 ```
 
-## Existing installations
+The first attempt creates the deployment but the service cannot start without its secrets. Check `amp boxes deployments alice/workbench` for `leavenowbot`. Ask Amp to set the four secrets on the `leavenowbot` deployment on `alice/workbench`. With `amp secrets set` on your own machine, always include both `--box alice/workbench` and `--deployment leavenowbot`. Omitting the deployment would give other apps the same secrets.
 
-Select the existing project and use its original region. Running `./deploy.sh` does not apply or destroy the old Terraform state, Firestore database, state bucket, Workload Identity resources, or deployer account. Those unused resources can be removed separately after a successful deployment, but removal is not required. Existing enabled values under these names are reused:
+Repeat the deploy command and check that the status is `ready`. Amp saves the target in `.amp/box-deploy.json` and sets `PORT` and `AMP_DEPLOYMENT_DATA_DIRECTORY` at runtime. SQLite lives in that directory and survives redeploys. Set `BOT_TIMEZONE` only to override `Europe/London`.
 
-* `leavenowbot-telegram-token`
-* `leavenowbot-maps-api-key`
-* `leavenowbot-webhook-secret`
-* `leavenowbot-allowed-user-ids`
+## Connect Telegram only when ready
 
-GitHub no longer deploys production. The repository workflow only runs tests and lint, so WIF GitHub variables are no longer needed.
+Telegram cannot sign in to a private deployment. To go live, run `amp boxes deploy --public` from the same checkout with the single saved target. Use the `url` in the result to check that `/healthz` returns `ok` and that `POST /telegram` without a secret returns 403.
 
-## Update a secret
-
-Add a new enabled Secret Manager version, then rerun `./deploy.sh` so Cloud Run creates a revision resolving `latest`. For example:
+Run this from the orb. It uses the Python interpreter packaged in the release and reads the deployment's credentials:
 
 ```sh
-printf '%s' 'NEW_VALUE' | gcloud secrets versions add leavenowbot-allowed-user-ids --data-file=-
-./deploy.sh
+amp boxes exec alice/workbench --deployment leavenowbot --as-app -- ./build/python/bin/python3 -IB -m leavenowbot.register_webhook
 ```
 
-Use the same command with the appropriate secret name from the list above. Do not put application values in GitHub. If the Telegram token or webhook secret changes, the redeploy registers the webhook with the new value.
+This replaces the bot's single webhook, preserves pending updates and checks the registered URL. Send `/start` in a private chat from an allowed account. Test a destination, arrival time and live location to verify routing separately.
 
-To rotate the Maps key while retaining its Routes API restriction, create a replacement with `gcloud services api-keys create --api-target=service=routes.googleapis.com`, store the result as a new `leavenowbot-maps-api-key` version, and redeploy.
+## Rotate credentials in both places
+
+Update both copies, run `amp orb restart-processes` in an existing development orb and redeploy the Box. Repeat webhook registration if the bot token, webhook secret or deployment URL changed. Ordinary app startup never registers a webhook.

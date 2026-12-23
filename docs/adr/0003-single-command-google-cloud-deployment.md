@@ -1,6 +1,6 @@
 # ADR 0003: Single-command Google Cloud deployment
 
-Status: Accepted
+Status: Superseded by [ADR 0004](0004-amp-box-hosting.md)
 
 ## Context
 

@@ -1,32 +1,29 @@
+import asyncio
 import hmac
 import logging
 import os
-from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
 import httpx
 import uvicorn
-from google.auth.transport.requests import Request as GoogleAuthRequest
-from google.cloud import tasks_v2
-from google.oauth2 import id_token
 from starlette.applications import Starlette
-from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Route
 from telegram import Update
+from telegram.error import TelegramError
 from telegram.ext import Application
 
 from leavenowbot.app import Bot, add_handlers
 from leavenowbot.routes import GoogleRoutes
+from leavenowbot.scheduler import Scheduler
 from leavenowbot.store import Store
-from leavenowbot.tasks import Scheduler
 
 LOG = logging.getLogger(__name__)
-UPDATE_ERROR: ContextVar[Exception | None] = ContextVar("update_error", default=None)
+UPDATE_FAILED = ContextVar("update_failed", default=False)
 
 
 @dataclass(frozen=True)
@@ -36,10 +33,7 @@ class Config:
     webhook_secret: str
     allowed: set[int]
     timezone: ZoneInfo
-    project: str
-    task_location: str
-    task_queue: str
-    task_service_account: str
+    database: str
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -49,10 +43,7 @@ class Config:
                 "TELEGRAM_BOT_TOKEN",
                 "GOOGLE_MAPS_API_KEY",
                 "TELEGRAM_WEBHOOK_SECRET",
-                "GOOGLE_CLOUD_PROJECT",
-                "TASK_LOCATION",
-                "TASK_QUEUE",
-                "TASK_SERVICE_ACCOUNT",
+                "AMP_DEPLOYMENT_DATA_DIRECTORY",
             )
         }
         try:
@@ -72,80 +63,45 @@ class Config:
             webhook_secret=values["TELEGRAM_WEBHOOK_SECRET"],
             allowed=allowed,
             timezone=ZoneInfo(os.environ.get("BOT_TIMEZONE", "Europe/London")),
-            project=values["GOOGLE_CLOUD_PROJECT"],
-            task_location=values["TASK_LOCATION"],
-            task_queue=values["TASK_QUEUE"],
-            task_service_account=values["TASK_SERVICE_ACCOUNT"],
+            database=os.path.join(values["AMP_DEPLOYMENT_DATA_DIRECTORY"], "leavenowbot.sqlite3"),
         )
 
 
-async def verify_cloud_task(request: Request, service_account: str) -> bool:
-    authorization = request.headers.get("authorization", "")
-    if not authorization.startswith("Bearer "):
-        return False
-    token = authorization.removeprefix("Bearer ")
-    try:
-        claims = await run_in_threadpool(
-            id_token.verify_oauth2_token,
-            token,
-            GoogleAuthRequest(),
-            str(request.url),
-        )
-    except ValueError:
-        return False
-    return bool(
-        claims.get("email_verified")
-        and claims.get("email") == service_account
-        and claims.get("iss") in {"accounts.google.com", "https://accounts.google.com"}
-    )
-
-
-def create_app(
-    config: Config | None = None,
-    *,
-    store=None,
-    routes=None,
-    tasks_client=None,
-    task_verifier: Callable[[Request, str], Awaitable[bool]] = verify_cloud_task,
-) -> Starlette:
+def create_app(config: Config | None = None, *, store=None, routes=None) -> Starlette:
     config = config or Config.from_env()
     http = httpx.AsyncClient(timeout=20)
-    store = store or Store(config.project)
+    store = store or Store(config.database)
     routes = routes or GoogleRoutes(config.maps_key, http)
-    tasks_client = tasks_client or tasks_v2.CloudTasksAsyncClient()
-    scheduler = Scheduler(
-        store,
-        tasks_client,
-        config.project,
-        config.task_location,
-        config.task_queue,
-        config.task_service_account,
-    )
     bot = Bot(store, routes, config.allowed, config.timezone)
     telegram = Application.builder().token(config.token).build()
     add_handlers(telegram, bot)
+    scheduler = Scheduler(store, lambda chat_id: bot.tick(telegram.bot, chat_id))
 
     async def error_handler(update, context):
         LOG.warning("Update failed (%s); sensitive details omitted", type(context.error).__name__)
-        UPDATE_ERROR.set(context.error)
+        UPDATE_FAILED.set(True)
 
     telegram.add_error_handler(error_handler)
 
     @asynccontextmanager
     async def lifespan(app):
-        await telegram.initialize()
-        await telegram.start()
         try:
-            yield
+            async with http, telegram:
+                await telegram.start()
+                checks = asyncio.create_task(scheduler.run())
+                try:
+                    yield
+                finally:
+                    checks.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await checks
+                    await telegram.stop()
+        except TelegramError as error:
+            # Telegram includes a rejected token in its exception message.
+            raise RuntimeError(f"Telegram failed ({type(error).__name__}).") from None
         finally:
-            await telegram.stop()
-            await telegram.shutdown()
-            await http.aclose()
             if isinstance(store, Store):
-                store.client.close()
-            close_tasks = getattr(getattr(tasks_client, "transport", None), "close", None)
-            if close_tasks:
-                await close_tasks()
+                store.close()
 
     async def health(request: Request) -> Response:
         return PlainTextResponse("ok")
@@ -158,41 +114,21 @@ def create_app(
             update = Update.de_json(await request.json(), telegram.bot)
         except (TypeError, ValueError):
             return PlainTextResponse("invalid update", status_code=400)
-        error_token = UPDATE_ERROR.set(None)
+        error_token = UPDATE_FAILED.set(False)
         try:
             await telegram.process_update(update)
-            if error := UPDATE_ERROR.get():
-                raise error
+            if UPDATE_FAILED.get():
+                return Response(status_code=500)
         finally:
-            UPDATE_ERROR.reset(error_token)
+            UPDATE_FAILED.reset(error_token)
         if bot.authorized(update):
-            trip = await store.get(update.effective_chat.id)
-            if trip is not None:
-                await scheduler.schedule(trip, str(request.url_for("task_check")))
-        return Response(status_code=204)
-
-    async def task_check(request: Request) -> Response:
-        if not await task_verifier(request, config.task_service_account):
-            return PlainTextResponse("forbidden", status_code=403)
-        try:
-            body = await request.json()
-            chat_id, token = int(body["chat_id"]), str(body["token"])
-        except (KeyError, TypeError, ValueError):
-            return PlainTextResponse("invalid task", status_code=400)
-        trip = await store.get(chat_id)
-        if trip is None or not hmac.compare_digest(trip.task_token, token):
-            return Response(status_code=204)
-        await bot.tick(telegram.bot, chat_id)
-        trip = await store.get(chat_id)
-        if trip is not None:
-            await scheduler.schedule(trip, str(request.url))
+            await scheduler.schedule(update.effective_chat.id)
         return Response(status_code=204)
 
     app = Starlette(
         routes=[
             Route("/healthz", health, methods=["GET"]),
             Route("/telegram", webhook, methods=["POST"]),
-            Route("/tasks/check", task_check, methods=["POST"], name="task_check"),
         ],
         lifespan=lifespan,
     )

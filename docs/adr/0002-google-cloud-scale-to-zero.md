@@ -1,6 +1,6 @@
 # ADR 0002: Scale to zero on Google Cloud
 
-Status: Accepted; deployment mechanism and build identity superseded by [ADR 0003](0003-single-command-google-cloud-deployment.md)
+Status: Superseded by [ADR 0004](0004-amp-box-hosting.md)
 
 ## Context
 

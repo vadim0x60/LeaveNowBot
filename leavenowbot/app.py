@@ -293,7 +293,7 @@ class Bot:
             except Forbidden:
                 await self.store.delete(trip.chat_id)
             except TelegramError:
-                LOG.warning("Telegram delivery failed; Cloud Tasks will retry")
+                LOG.warning("Telegram delivery failed; the scheduler will retry")
                 raise
 
 
