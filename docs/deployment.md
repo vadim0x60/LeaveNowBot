@@ -1,6 +1,8 @@
 # Amp Box deployment
 
-Use a named deployment on a personal [Amp Box](https://ampcode.com/docs/boxes). The bot needs Google Cloud only for the Routes API. Do not run the old `deploy.sh`: it provisions Cloud Run and can change Telegram's webhook.
+The bot runs on a personal [Amp Box](https://ampcode.com/docs/boxes). It uses Google Cloud only for the Routes API.
+
+To update an existing deployment, check the Box, deployment name and branch in [`.amp/box-deploy.json`](../.amp/box-deploy.json). Push your changes to that branch and run `amp boxes deploy` from the checkout in an orb. To switch to a different pushed branch, run `amp boxes deploy --branch BRANCH` instead. Pushing alone does not deploy the bot.
 
 ## Set the project secrets
 
@@ -15,23 +17,34 @@ The project copy lets agents in development orbs use the live APIs. A personal B
 
 In the key's Google Cloud project, check [billing](https://console.cloud.google.com/projectselector/billing), [enable Routes API](https://console.cloud.google.com/apis/library/routes.googleapis.com) and [permit it on the key](https://console.cloud.google.com/google/maps-apis/credentials). Selecting the API on the key does not enable the service. Browser referrer restrictions won't work for this server.
 
-## Give the deployment its own copy
+## Set up a new deployment
 
-Push the branch with [`.amp/box.yaml`](../.amp/box.yaml) first. From the checkout in an orb, replace `alice/workbench` with your personal Box. Add `--branch BRANCH` for a non-default branch.
+Push the branch with [`.amp/box.yaml`](../.amp/box.yaml) first. From that branch in an orb, override the saved target with your own Box and branch. Replace `alice/workbench` with your Box in all commands below.
 
 ```sh
-amp boxes deploy --on alice/workbench --name leavenowbot --private
+amp boxes deploy --on alice/workbench --name leavenowbot --branch "$(git branch --show-current)" --private
 ```
 
-The first attempt creates the deployment but the service cannot start without its secrets. Check `amp boxes deployments alice/workbench` for `leavenowbot`. Ask Amp to set the four secrets on the `leavenowbot` deployment on `alice/workbench`. With `amp secrets set` on your own machine, always include both `--box alice/workbench` and `--deployment leavenowbot`. Omitting the deployment would give other apps the same secrets.
+The first attempt creates the deployment but the service cannot start without its secrets. Check `amp boxes deployments alice/workbench` for `leavenowbot`. Ask Amp to set the same four secrets on that deployment. To override `Europe/London`, set `BOT_TIMEZONE` as a deployment environment variable.
 
-Repeat the deploy command and check that the status is `ready`. Amp saves the target in `.amp/box-deploy.json` and sets `PORT` and `AMP_DEPLOYMENT_DATA_DIRECTORY` at runtime. SQLite lives in that directory and survives redeploys. Set `BOT_TIMEZONE` only to override `Europe/London`.
+If you set secrets from your own machine, include **both** scope flags. Omitting `--deployment` gives other apps on the Box the same credentials. For example, with the key in a local file outside the repository:
+
+```sh
+amp secrets set GOOGLE_MAPS_API_KEY --secret --box alice/workbench --deployment leavenowbot --data-file /path/to/key
+```
+
+Repeat the deploy command and check that the status is `ready`. Amp updates `.amp/box-deploy.json`; commit it only to the branch you want to deploy to this Box. Amp sets `PORT` and `AMP_DEPLOYMENT_DATA_DIRECTORY` at runtime. SQLite lives in that directory and survives redeploys.
 
 ## Connect Telegram only when ready
 
-Telegram cannot sign in to a private deployment. To go live, run `amp boxes deploy --public` from the same checkout with the single saved target. Use the `url` in the result to check that `/healthz` returns `ok` and that `POST /telegram` without a secret returns 403.
+Telegram cannot sign in to a private deployment. To go live, run `amp boxes deploy --public` from the same checkout with the single saved target. Set `URL` to the `url` in the result. Check that the service is healthy and rejects requests without Telegram's secret:
 
-Run this from the orb. It uses the Python interpreter packaged in the release and reads the deployment's credentials:
+```sh
+curl -fsS "${URL%/}/healthz"                                   # ok
+curl -sS -o /dev/null -w '%{http_code}\n' -d '{}' "${URL%/}/telegram"  # 403
+```
+
+Register the webhook from the orb. This command reads the deployment's credentials:
 
 ```sh
 amp boxes exec alice/workbench --deployment leavenowbot --as-app -- ./build/python/bin/python3 -IB -m leavenowbot.register_webhook
@@ -41,4 +54,4 @@ This replaces the bot's single webhook, preserves pending updates and checks the
 
 ## Rotate credentials in both places
 
-Update both copies, run `amp orb restart-processes` in an existing development orb and redeploy the Box. Repeat webhook registration if the bot token, webhook secret or deployment URL changed. Ordinary app startup never registers a webhook.
+Update the secret in the Amp project and on the Box deployment. Run `amp orb restart-processes` in an existing development orb and redeploy the bot. Repeat webhook registration if the bot token, webhook secret or deployment URL changed. Ordinary app startup never registers a webhook.

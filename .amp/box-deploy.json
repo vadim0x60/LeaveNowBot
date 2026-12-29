@@ -1,0 +1,10 @@
+{
+  "targets": {
+    "default": {
+      "on": "vadimdotme/thebox",
+      "name": "leavenowbot",
+      "branch": "amp-box",
+      "private": true
+    }
+  }
+}
